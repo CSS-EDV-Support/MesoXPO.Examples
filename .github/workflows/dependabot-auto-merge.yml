@@ -1,14 +1,19 @@
 # Erzeugt von Rollout-Dependabot.ps1
 #
-# Patch- und Minor-Updates von Dependabot werden automatisch approved und via
-# Auto-Merge gemergt, sobald alle erforderlichen Checks gruen sind.
-# Major-Updates bleiben bewusst liegen und muessen manuell geprueft werden.
+# Patch- und Minor-Updates von Dependabot werden automatisch approved und
+# gemergt, aber nur nach gruener CI:
+#   - Hat der Ziel-Branch erforderliche Checks (Branch Protection oder Ruleset),
+#     wartet GitHubs Auto-Merge auf sie.
+#   - Sonst wartet dieser Workflow selbst, bis alle Workflow-Laeufe und Checks
+#     zum Stand des PRs fertig sind, und mergt nur, wenn keiner rot ist.
+# Ohne CI-Lauf, bei roter CI oder nach Zeitablauf bleibt der PR offen und bekommt
+# einen Kommentar mit dem Grund. Major-Updates bleiben immer liegen.
 #
 # Voraussetzungen:
 #   - Repo-Einstellung "Allow auto-merge" ist aktiv
 #     (gh api -X PATCH repos/OWNER/REPO -F allow_auto_merge=true)
-#   - Branch Protection mit erforderlichen Status-Checks, sonst mergt das hier
-#     auch einen roten Build.
+#   - Ein Workflow, der bei pull_request baut oder testet. Ohne ihn wird nichts
+#     automatisch gemergt.
 #   - GitHub App "css-dependabot-auto-merge" (Contents, Pull requests, Workflows:
 #     read/write) mit den Secrets AUTOMERGE_APP_CLIENT_ID + AUTOMERGE_APP_PRIVATE_KEY.
 #     Merges mit dem GITHUB_TOKEN loesen keine Folge-Workflows aus - ohne App
@@ -24,11 +29,19 @@ on: pull_request_target
 permissions:
   contents: write
   pull-requests: write
+  actions: read
+  checks: read
+  statuses: read
 
 jobs:
   auto-merge:
     if: github.event.pull_request.user.login == 'dependabot[bot]'
     runs-on: ubuntu-latest
+    timeout-minutes: 110
+    # Ein neuer Stand des PRs loest den wartenden Lauf ab.
+    concurrency:
+      group: dependabot-auto-merge-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
     env:
       HAS_APP: ${{ secrets.AUTOMERGE_APP_PRIVATE_KEY != '' }}
     steps:
@@ -53,18 +66,31 @@ jobs:
       # Bewusst positiv formuliert: nur explizit minor/patch wird gemergt.
       # Ein "!= semver-major" waere gefaehrlich, weil update-type bei manchen
       # Oekosystemen leer bleiben kann - der Vergleich waere dann true.
-      - name: Approve + Auto-Merge (nur Patch/Minor)
+      - name: Nach gruener CI approven und mergen (nur Patch/Minor)
         if: >-
           steps.meta.outputs.update-type == 'version-update:semver-patch' ||
           steps.meta.outputs.update-type == 'version-update:semver-minor'
         env:
           PR_URL: ${{ github.event.pull_request.html_url }}
-          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+          BASE: ${{ github.event.pull_request.base.ref }}
           REPO: ${{ github.repository }}
+          MERGE_TOKEN: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
+          # Gelesen und kommentiert wird mit dem GITHUB_TOKEN: Die App hat kein
+          # Leserecht auf Actions und Checks.
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -euo pipefail
+
+          offen_lassen() {
+            echo "::warning::Kein Auto-Merge: $1"
+            gh pr comment "$PR_URL" --body "Kein Auto-Merge: $1"
+            exit 0
+          }
+
           # --squash nicht hartkodieren: manche Repos erlauben nur Rebase, dort
           # scheitert der Merge sonst mit "Squash merges are not allowed".
-          METHOD=$(gh api "repos/$REPO" --jq '
+          METHOD=$(GH_TOKEN="$MERGE_TOKEN" gh api "repos/$REPO" --jq '
             if .allow_squash_merge then "--squash"
             elif .allow_merge_commit then "--merge"
             elif .allow_rebase_merge then "--rebase"
@@ -73,20 +99,87 @@ jobs:
             echo "::error::Repository erlaubt keine Merge-Methode"
             exit 1
           fi
-          gh pr review --approve "$PR_URL"
 
-          # --auto wartet auf *erforderliche* Checks. Ohne Branch Protection
-          # gibt es keine, und GitHub lehnt das Aktivieren ab. Dann bleibt nur
-          # sofort mergen - ohne Check-Gate, deshalb die Warnung.
-          if ! gh pr merge "$METHOD" --auto "$PR_URL" 2>err.txt; then
-            if grep -q 'Protected branch rules not configured' err.txt; then
-              echo "::warning::Keine Branch Protection - es wird ohne Check-Gate gemergt"
-              gh pr merge "$METHOD" "$PR_URL"
-            else
-              cat err.txt >&2
-              exit 1
-            fi
+          # Erforderliche Checks aus Branch Protection und Rulesets. Scheitert die
+          # Abfrage, gilt "keine": Dann wartet der Workflow selbst.
+          PFLICHT=$( {
+            gh api "repos/$REPO/branches/$BASE" \
+              --jq '.protection.required_status_checks.contexts[]?' || true
+            gh api "repos/$REPO/rules/branches/$BASE" \
+              --jq '.[] | select(.type == "required_status_checks") | .parameters.required_status_checks[].context' || true
+          } 2>/dev/null | grep -c . || true)
+          if [ "$PFLICHT" -gt 0 ]; then
+            echo "$PFLICHT erforderliche Checks - GitHub wartet auf sie."
+            GH_TOKEN="$MERGE_TOKEN" gh pr review --approve "$PR_URL"
+            GH_TOKEN="$MERGE_TOKEN" gh pr merge "$METHOD" --auto "$PR_URL"
+            exit 0
           fi
+
+          # Je Workflow und Ausloeser zaehlt nur der juengste Lauf: Ein durch
+          # "concurrency" abgeloester Lauf ist kein roter Build. Der eigene Lauf
+          # zaehlt nicht. Laeufe unter "dynamic/" (etwa CodeQL) duerfen nicht rot
+          # sein, belegen aber keinen Build. Scheitert eine Abfrage, gibt es keinen
+          # Stand: Eine fehlende Antwort darf nicht wie "nichts Rotes" aussehen.
+          stand() {
+            {
+              gh api --paginate "repos/$REPO/actions/runs?head_sha=$SHA&per_page=100" --jq '.workflow_runs[]
+                | select(.path | startswith(".github/workflows/dependabot-auto-merge.yml") | not)
+                | {k: "\(.path) \(.event)", id, name, status, ergebnis: .conclusion,
+                   beleg: (.path | startswith("dynamic/") | not)}' &&
+              gh api --paginate "repos/$REPO/commits/$SHA/check-runs?per_page=100" --jq '.check_runs[]
+                | select(.app.slug != "github-actions")
+                | {k: "check \(.app.slug) \(.name)", id, name, status, ergebnis: .conclusion, beleg: false}' &&
+              gh api "repos/$REPO/commits/$SHA/status" --jq '.statuses[]
+                | {k: "status \(.context)", id, name: .context, beleg: false, ergebnis: .state,
+                   status: (if .state == "pending" then "pending" else "completed" end)}'
+            } > stand.json || return 1
+            jq -rs '
+              group_by(.k) | map(max_by(.id))
+              | [ (map(select(.status == "completed"
+                    and (.ergebnis | IN("success", "skipped", "neutral") | not))) | map(.name) | unique | join(", ")),
+                  (map(select(.status != "completed")) | length),
+                  (map(select(.beleg and .status == "completed" and .ergebnis == "success")) | length) ]
+              | "\(.[1]) \(.[2]) \(.[0])"' stand.json
+          }
+
+          # Laeufe erscheinen erst nach einigen Sekunden, deshalb die Pause am
+          # Anfang und zwei gleiche gruene Ergebnisse hintereinander.
+          sleep 60
+          GRUEN_IN_FOLGE=0
+          OHNE_LAUF=0
+          FERTIG=""
+          for _ in $(seq 1 180); do
+            if ! ERGEBNIS=$(stand); then
+              echo "Stand nicht lesbar, neuer Versuch."
+              GRUEN_IN_FOLGE=0
+              sleep 30
+              continue
+            fi
+            read -r OFFEN GRUEN ROT <<< "$ERGEBNIS"
+            echo "offen: $OFFEN, gruen: $GRUEN, rot: ${ROT:-keine}"
+            if [ -n "$ROT" ]; then
+              offen_lassen "Die CI ist nicht gruen ($ROT)."
+            elif [ "$OFFEN" -gt 0 ]; then
+              GRUEN_IN_FOLGE=0
+              OHNE_LAUF=0
+            elif [ "$GRUEN" -gt 0 ]; then
+              GRUEN_IN_FOLGE=$((GRUEN_IN_FOLGE + 1))
+              if [ "$GRUEN_IN_FOLGE" -ge 2 ]; then FERTIG=ja; break; fi
+            else
+              OHNE_LAUF=$((OHNE_LAUF + 1))
+              if [ "$OHNE_LAUF" -ge 6 ]; then
+                offen_lassen "Zu diesem Stand lief keine CI. Bitte manuell pruefen."
+              fi
+            fi
+            sleep 30
+          done
+          if [ -z "$FERTIG" ]; then
+            offen_lassen "Die CI war nach 90 Minuten nicht fertig. Bitte manuell pruefen."
+          fi
+
+          # Genau der gepruefte Stand: Wurde inzwischen gepusht, lehnt GitHub ab.
+          GH_TOKEN="$MERGE_TOKEN" gh pr review --approve "$PR_URL"
+          GH_TOKEN="$MERGE_TOKEN" gh pr merge "$METHOD" --match-head-commit "$SHA" "$PR_URL"
 
       - name: Alles andere nur markieren
         if: >-
